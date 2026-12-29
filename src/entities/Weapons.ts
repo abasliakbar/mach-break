@@ -88,6 +88,11 @@ export class WeaponManager {
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
   private smokeTimer = 0;
 
+  private readonly maxBullets = 120;
+  private readonly maxFlares = 32;
+  private readonly maxParticles = 160;
+  private readonly maxShockwaves = 12;
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.bulletGeo.rotateX(Math.PI / 2);
@@ -102,6 +107,10 @@ export class WeaponManager {
     shooterVelocity: THREE.Vector3,
     fromPlayer: boolean
   ): void {
+    if (this.bullets.length >= this.maxBullets) {
+      const oldest = this.bullets.shift();
+      if (oldest) this.scene.remove(oldest.mesh);
+    }
     const mesh = new THREE.Mesh(
       this.bulletGeo,
       fromPlayer ? this.playerBulletMat : this.enemyBulletMat
@@ -109,7 +118,8 @@ export class WeaponManager {
     mesh.position.copy(origin);
 
     const vel = direction.clone().normalize().multiplyScalar(BULLET_SPEED).addScaledVector(shooterVelocity, 0.35);
-    mesh.lookAt(origin.clone().add(vel));
+    this.tmpVec.copy(origin).add(vel);
+    mesh.lookAt(this.tmpVec);
     this.scene.add(mesh);
 
     this.bullets.push({
@@ -187,6 +197,13 @@ export class WeaponManager {
         .addScaledVector(forward, -3.0);
       this.scene.add(mesh);
 
+      if (this.flares.length >= this.maxFlares) {
+        const oldest = this.flares.shift();
+        if (oldest) {
+          this.scene.remove(oldest.mesh);
+          (oldest.mesh.material as THREE.Material).dispose();
+        }
+      }
       const vel = shooterVelocity
         .clone()
         .multiplyScalar(0.42)
@@ -262,6 +279,13 @@ export class WeaponManager {
         .normalize()
         .multiplyScalar(speed);
 
+      if (this.particles.length >= this.maxParticles) {
+        const oldest = this.particles.shift();
+        if (oldest) {
+          this.scene.remove(oldest.mesh);
+          (oldest.mesh.material as THREE.Material).dispose();
+        }
+      }
       this.particles.push({
         mesh,
         velocity: vel,
@@ -290,6 +314,13 @@ export class WeaponManager {
         ring.rotation.set(0.35, Math.random() * Math.PI, 0.2);
       }
       this.scene.add(ring);
+      if (this.shockwaves.length >= this.maxShockwaves) {
+        const oldest = this.shockwaves.shift();
+        if (oldest) {
+          this.scene.remove(oldest.mesh);
+          (oldest.mesh.material as THREE.Material).dispose();
+        }
+      }
       this.shockwaves.push({
         mesh: ring,
         life: 0,
@@ -363,7 +394,7 @@ export class WeaponManager {
       m.position.addScaledVector(m.velocity, dt);
       m.mesh.lookAt(this.tmpVec.copy(m.position).add(m.direction));
 
-      if (emitSmoke) {
+      if (emitSmoke && this.particles.length < this.maxParticles) {
         const sMat = new THREE.MeshBasicMaterial({
           color: m.fromPlayer ? '#f0f7ff' : '#ffe2d6',
           transparent: true,
@@ -399,7 +430,7 @@ export class WeaponManager {
       f.mesh.scale.setScalar(0.85 + ratio * 0.75);
       (f.mesh.material as THREE.MeshBasicMaterial).opacity = Math.min(1, ratio * 1.4);
 
-      if (emitSmoke) {
+      if (emitSmoke && this.particles.length < this.maxParticles) {
         const sMat = new THREE.MeshBasicMaterial({
           color: '#fff6e0',
           transparent: true,

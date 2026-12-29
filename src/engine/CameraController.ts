@@ -20,6 +20,8 @@ export class CameraController {
   private initialized = false;
   private shakeTime = 0;
   private orbitAngle = 0.65;
+  private shockwaveTimer = 0;
+  private shockwaveStrength = 0;
 
   // Scratch vectors
   private readonly tmpTargetPos = new THREE.Vector3();
@@ -41,8 +43,15 @@ export class CameraController {
     this.camera.updateProjectionMatrix();
   }
 
+  public triggerShockwave(strength = 1.0): void {
+    this.shockwaveStrength = Math.max(this.shockwaveStrength, strength);
+    this.shockwaveTimer = 0.42;
+  }
+
   public reset(jet: PlayerJet): void {
     this.initialized = false;
+    this.shockwaveTimer = 0;
+    this.shockwaveStrength = 0;
     this.update(0.016, jet, false);
   }
 
@@ -80,12 +89,17 @@ export class CameraController {
 
   public update(dt: number, jet: PlayerJet, isActive: boolean): void {
     this.shakeTime += dt;
-    const speedNorm = Math.max(0, Math.min(1, (jet.speedKmh - 300) / 2100));
+    if (this.shockwaveTimer > 0) {
+      this.shockwaveTimer = Math.max(0, this.shockwaveTimer - dt);
+    }
+    const shockRatio = this.shockwaveTimer / 0.42;
+    const speedNorm = Math.max(0, Math.min(1, (jet.speedKmh - 300) / 2380));
 
-    // Dynamic FOV boost during high speed & afterburner
+    // Dynamic FOV boost during high speed, afterburner & sonic boom shockwave kick
     const baseFov = this.mode === 'cockpit' ? 72 : 60;
-    const targetFov = baseFov + speedNorm * 8 + (jet.afterburner ? 10 : 0) - (jet.airbrake ? 3.5 : 0);
-    this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 6.5);
+    const shockFovKick = shockRatio * 6.5 * this.shockwaveStrength;
+    const targetFov = baseFov + speedNorm * 8.5 + (jet.afterburner ? 10 : 0) - (jet.airbrake ? 3.5 : 0) + shockFovKick;
+    this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 7.2, dt);
     this.camera.fov = this.currentFov;
     this.camera.updateProjectionMatrix();
 
@@ -150,9 +164,12 @@ export class CameraController {
 
     this.camera.position.copy(this.chasePos);
 
-    // Subtle high-speed / afterburner camera shake
-    if (isActive && (jet.afterburner || jet.gForce > 4.2)) {
-      const amp = (jet.afterburner ? 0.14 : 0) + Math.max(0, (jet.gForce - 4.2) * 0.035);
+    // Subtle high-speed / afterburner / sonic-boom camera shake
+    if (isActive && (jet.afterburner || jet.gForce > 4.2 || shockRatio > 0.01)) {
+      const amp =
+        (jet.afterburner ? 0.14 : 0) +
+        Math.max(0, (jet.gForce - 4.2) * 0.035) +
+        shockRatio * 0.55 * this.shockwaveStrength;
       this.camera.position.x += Math.sin(this.shakeTime * 51) * amp;
       this.camera.position.y += Math.cos(this.shakeTime * 67) * amp;
     }

@@ -17,7 +17,13 @@ export interface PlayerTelemetry {
   pitchDeg: number;
   rollDeg: number;
   gForce: number;
+  agl: number;
   lowAltitudeWarning: boolean;
+  gpwsWarning: boolean;
+  supersonic: boolean;
+  justBrokeMach1: boolean;
+  cobraActive: boolean;
+  canCobra: boolean;
   cannonHeat: number;       // 0..1
   cannonOverheated: boolean;
   missiles: number;
@@ -55,6 +61,11 @@ export class PlayerJet {
   public afterburner = false;
   public airbrake = false;
   public gForce = 1.0;
+  public mach = 0.75;
+  public cobraActive = false;
+  private cobraTimer = 0;
+  private cobraCooldown = 0;
+  private wasSupersonic = false;
 
   // Combat & weapons state
   public cannonHeat = 0;
@@ -127,6 +138,11 @@ export class PlayerJet {
     this.rollRate = 0;
     this.smoothedG = 1.0;
     this.gForce = 1.0;
+    this.mach = 0.75;
+    this.wasSupersonic = false;
+    this.cobraActive = false;
+    this.cobraTimer = 0;
+    this.cobraCooldown = 0;
     this.cannonHeat = 0;
     this.cannonOverheated = false;
     this.cannonCooldownTimer = 0;
@@ -174,6 +190,23 @@ export class PlayerJet {
     return true;
   }
 
+  public canPerformCobra(): boolean {
+    return (
+      (this.jetId === 'su57' || this.jetId === 'f22') &&
+      this.speedKmh < 1120 &&
+      !this.cobraActive &&
+      this.cobraCooldown <= 0
+    );
+  }
+
+  public triggerCobra(): boolean {
+    if (!this.canPerformCobra()) return false;
+    this.cobraActive = true;
+    this.cobraTimer = 0;
+    this.cobraCooldown = 3.2;
+    return true;
+  }
+
   private syncBasis(): void {
     this.forward.set(0, 0, -1).applyQuaternion(this.quaternion).normalize();
     this.up.set(0, 1, 0).applyQuaternion(this.quaternion).normalize();
@@ -182,6 +215,7 @@ export class PlayerJet {
 
   public update(dt: number, input: InputState, desiredWorldDir: THREE.Vector3, isCockpit: boolean): PlayerTelemetry {
     this.time += dt;
+    this.cobraCooldown = Math.max(0, this.cobraCooldown - dt);
 
     // Cannon heat cooling
     if (this.cannonOverheated) {
@@ -333,9 +367,22 @@ export class PlayerJet {
     const pitchLambda = targetPitchRate === 0 ? 11.0 : 8.5;
     const yawLambda = targetYawRate === 0 ? 12.0 : 8.2;
 
-    this.rollRate = THREE.MathUtils.damp(this.rollRate, targetRollRate, rollLambda, dt);
-    this.pitchRate = THREE.MathUtils.damp(this.pitchRate, targetPitchRate, pitchLambda, dt);
-    this.yawRate = THREE.MathUtils.damp(this.yawRate, targetYawRate, yawLambda, dt);
+    if (this.cobraActive) {
+      // Dramatic post-stall Pugachev's Cobra: rapid nose-up snap, sharp airspeed bleed, clean recovery
+      this.cobraTimer += dt;
+      this.pitchRate = this.cobraTimer < 0.42 ? 3.2 : -1.85;
+      this.rollRate = THREE.MathUtils.damp(this.rollRate, 0, 8, dt);
+      this.yawRate = THREE.MathUtils.damp(this.yawRate, 0, 8, dt);
+      this.speedKmh = Math.max(this.spec.minSpeedKmh, this.speedKmh - 560 * dt);
+      if (this.cobraTimer >= 1.12) {
+        this.cobraActive = false;
+        this.cobraTimer = 0;
+      }
+    } else {
+      this.rollRate = THREE.MathUtils.damp(this.rollRate, targetRollRate, rollLambda, dt);
+      this.pitchRate = THREE.MathUtils.damp(this.pitchRate, targetPitchRate, pitchLambda, dt);
+      this.yawRate = THREE.MathUtils.damp(this.yawRate, targetYawRate, yawLambda, dt);
+    }
 
     // Clamp microscopic residual angular velocities to exact zero
     if (targetRollRate === 0 && Math.abs(this.rollRate) < 0.002) this.rollRate = 0;
@@ -373,8 +420,8 @@ export class PlayerJet {
     if (this.position.y < minAltitude) {
       this.position.y = minAltitude;
       if (this.forward.y < 0.04) {
-        const upTilt = new THREE.Quaternion().setFromAxisAngle(this.right, 0.16);
-        this.quaternion.premultiply(upTilt).normalize();
+        this.tmpQuat.setFromAxisAngle(this.right, 0.16);
+        this.quaternion.premultiply(this.tmpQuat).normalize();
         this.syncBasis();
       }
     }
@@ -382,24 +429,37 @@ export class PlayerJet {
       this.position.y = 4200;
     }
 
-    // 5. G-force calculation
+    // 5. Altitude-based speed of sound & true Mach number + sonic boom detection
+    const speedOfSoundKmh = 1225 - Math.min(this.position.y, 11000) * 0.014;
+    this.mach = this.speedKmh / speedOfSoundKmh;
+    const supersonic = this.mach >= 1.0;
+    const justBrokeMach1 = supersonic && !this.wasSupersonic && input.active;
+    this.wasSupersonic = supersonic;
+
+    // 6. G-force calculation (negative G spike during sudden nose-down push / Cobra recovery)
     const turnAngle = this.prevForward.angleTo(this.forward);
     const omega = dt > 0.0001 ? turnAngle / dt : 0;
-    const instantG = Math.max(0.2, Math.min(9.8, 1.0 + (omega * (this.speedKmh / 3.6)) / 24.0));
+    let instantG = Math.max(0.2, Math.min(9.8, 1.0 + (omega * (this.speedKmh / 3.6)) / 24.0));
+    if (this.cobraActive && this.cobraTimer < 0.42) instantG = 9.2;
+    else if (this.pitchRate < -0.95) instantG = -1.6;
     this.smoothedG += (instantG - this.smoothedG) * Math.min(1, dt * 6);
     this.gForce = this.smoothedG;
     this.prevForward.copy(this.forward);
 
-    // 6. Update visuals & contrails
+    // 7. Update visuals, Mach cone, over-wing vapor & contrails
+    const aoaVapor = Math.min(
+      1.0,
+      Math.max(0, (this.gForce - 2.3) * 0.24) + (this.cobraActive ? 0.95 : 0) + (this.mach > 0.94 ? 0.25 : 0)
+    );
     this.rig.root.position.copy(this.position);
     this.rig.root.quaternion.copy(this.quaternion);
     this.rig.airframe.visible = !isCockpit;
     this.rig.cockpitFrame.visible = isCockpit;
-    this.rig.updateEffects(this.time, this.throttle, this.afterburner, dt);
+    this.rig.updateEffects(this.time, this.throttle, this.afterburner, dt, this.mach, aoaVapor);
 
     const contrailIntensity = Math.min(
-      0.86,
-      Math.max(0, (speedNorm - 0.14) * 0.48) + Math.max(0, (this.gForce - 2.1) * 0.18) + (this.afterburner ? 0.26 : 0)
+      0.9,
+      Math.max(0, (speedNorm - 0.14) * 0.48) + Math.max(0, (this.gForce - 1.9) * 0.22) + (this.afterburner ? 0.26 : 0) + (this.cobraActive ? 0.45 : 0)
     );
     this.rig.leftWingtipAnchor.getWorldPosition(this.tmpVec1);
     this.rig.rightWingtipAnchor.getWorldPosition(this.tmpVec3);
@@ -410,10 +470,13 @@ export class PlayerJet {
     let headingDeg = (-THREE.MathUtils.radToDeg(this.tmpEuler.y)) % 360;
     if (headingDeg < 0) headingDeg += 360;
 
+    const currentAgl = Math.max(0, this.position.y - exactGround);
+    const gpwsWarning = currentAgl < 90 && this.velocity.y < -6.0;
+
     return {
       jetName: this.spec.name,
       speedKmh: this.speedKmh,
-      mach: this.speedKmh / 1235,
+      mach: this.mach,
       altitudeM: this.position.y,
       throttle: this.throttle,
       afterburner: this.afterburner,
@@ -422,7 +485,13 @@ export class PlayerJet {
       pitchDeg: THREE.MathUtils.radToDeg(this.tmpEuler.x),
       rollDeg: THREE.MathUtils.radToDeg(this.tmpEuler.z),
       gForce: this.gForce,
-      lowAltitudeWarning: (this.position.y - exactGround) < 125 && this.forward.y < 0.02,
+      agl: currentAgl,
+      lowAltitudeWarning: currentAgl < 125 && this.forward.y < 0.02,
+      gpwsWarning,
+      supersonic,
+      justBrokeMach1,
+      cobraActive: this.cobraActive,
+      canCobra: this.canPerformCobra(),
       cannonHeat: this.cannonHeat,
       cannonOverheated: this.cannonOverheated,
       missiles: this.missiles,

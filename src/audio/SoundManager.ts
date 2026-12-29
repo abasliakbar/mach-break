@@ -20,9 +20,15 @@ export class SoundManager {
   private lockGain: GainNode | null = null;
   private lockLfoTimer = 0;
 
-  // RWR urgent double-beep warning timer
+  // Afterburner crackle layer
+  private abCrackleGain: GainNode | null = null;
+  private abCrackleFilter: BiquadFilterNode | null = null;
+
+  // RWR & GPWS warning timers
   private rwrTimer = 0;
   private rwrStep = 0;
+  private gpwsTimer = 0;
+  private gpwsStep = 0;
 
   // Wind rush
   private windGain: GainNode | null = null;
@@ -102,6 +108,24 @@ export class SoundManager {
       this.engineNoiseGain.connect(this.masterGain);
       jetNoise.start();
 
+      // 1b-ii. Roaring afterburner crackle layer (bandpass-filtered noise)
+      const abCrackle = this.ctx.createBufferSource();
+      abCrackle.buffer = this.noiseBuffer;
+      abCrackle.loop = true;
+
+      this.abCrackleFilter = this.ctx.createBiquadFilter();
+      this.abCrackleFilter.type = 'bandpass';
+      this.abCrackleFilter.frequency.value = 1150;
+      this.abCrackleFilter.Q.value = 0.7;
+
+      this.abCrackleGain = this.ctx.createGain();
+      this.abCrackleGain.gain.value = 0;
+
+      abCrackle.connect(this.abCrackleFilter);
+      this.abCrackleFilter.connect(this.abCrackleGain);
+      this.abCrackleGain.connect(this.masterGain);
+      abCrackle.start();
+
       // 1c. High-speed slipstream wind
       const windNoise = this.ctx.createBufferSource();
       windNoise.buffer = this.noiseBuffer;
@@ -166,7 +190,9 @@ export class SoundManager {
     afterburner: boolean,
     isCockpit: boolean,
     lockState: 'none' | 'searching' | 'locking' | 'locked',
-    missileIncoming: boolean
+    missileIncoming: boolean,
+    gpwsWarning = false,
+    altitudeRatio = 0.2
   ): void {
     if (
       !this.unlocked ||
@@ -177,6 +203,8 @@ export class SoundManager {
       !this.engineOscFilter ||
       !this.engineNoiseGain ||
       !this.engineNoiseFilter ||
+      !this.abCrackleGain ||
+      !this.abCrackleFilter ||
       !this.windGain ||
       !this.windFilter ||
       !this.lockOsc ||
@@ -191,42 +219,48 @@ export class SoundManager {
     const cockpitMul = isCockpit ? 0.68 : 1.0;
 
     // 1. Jet engine hum & roar scaling with airspeed and booming on Afterburner
-    const baseFreq = 82 + ct * 110 + cs * 68 + (afterburner ? 34 : 0);
+    const baseFreq = 82 + ct * 112 + cs * 72 + (afterburner ? 36 : 0);
     this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.07);
     this.engineSubOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.07);
     this.engineOscFilter.frequency.setTargetAtTime(
-      (220 + ct * 280 + cs * 180) * (isCockpit ? 0.72 : 1.0),
+      (220 + ct * 290 + cs * 190) * (isCockpit ? 0.72 : 1.0),
       now,
       0.08
     );
     this.engineOscGain.gain.setTargetAtTime((0.08 + ct * 0.1 + cs * 0.06) * cockpitMul, now, 0.08);
 
-    const roarFreq = afterburner ? 820 : 185 + ct * 170 + cs * 140;
-    const roarGain = (afterburner ? 1.08 : 0.14 + ct * 0.22 + cs * 0.14) * cockpitMul;
+    const roarFreq = afterburner ? 860 : 185 + ct * 170 + cs * 140;
+    const roarGain = (afterburner ? 1.12 : 0.14 + ct * 0.22 + cs * 0.14) * cockpitMul;
     this.engineNoiseFilter.frequency.setTargetAtTime(roarFreq * (isCockpit ? 0.72 : 1.0), now, 0.09);
     this.engineNoiseGain.gain.setTargetAtTime(roarGain, now, 0.09);
 
-    // Slipstream wind
-    this.windFilter.frequency.setTargetAtTime(380 + cs * 1050, now, 0.09);
-    this.windGain.gain.setTargetAtTime((0.03 + cs * 0.32) * (isCockpit ? 0.4 : 1.0), now, 0.09);
+    // Afterburner crackle bursts
+    const crackleMod = afterburner ? 0.26 + Math.random() * 0.18 : 0.0;
+    this.abCrackleGain.gain.setTargetAtTime(crackleMod * cockpitMul, now, 0.04);
+    this.abCrackleFilter.frequency.setTargetAtTime(880 + Math.random() * 720, now, 0.04);
 
-    // 2. Missile Lock-On Audio: pulsing low growl while locking -> solid high-pitched tone when LOCKED
+    // Altitude/speed-scaled wind rush (slightly thinner air feel at high altitude)
+    const airDensity = Math.max(0.58, 1.0 - altitudeRatio * 0.35);
+    this.windFilter.frequency.setTargetAtTime(380 + cs * 1120, now, 0.09);
+    this.windGain.gain.setTargetAtTime((0.03 + cs * 0.34) * airDensity * (isCockpit ? 0.4 : 1.0), now, 0.09);
+
+    // 2. AIM-9X Lock-On Audio: low growl searching/locking -> pure screaming lock tone
     if (lockState === 'locking') {
-      this.lockLfoTimer += dt * 11.5;
+      this.lockLfoTimer += dt * 12.5;
       const pulse = 0.5 + 0.5 * Math.sin(this.lockLfoTimer * Math.PI * 2);
       this.lockOsc.type = 'sawtooth';
-      this.lockOsc.frequency.setTargetAtTime(165 + pulse * 55, now, 0.02);
-      this.lockGain.gain.setTargetAtTime(0.06 + pulse * 0.09, now, 0.02);
+      this.lockOsc.frequency.setTargetAtTime(165 + pulse * 62, now, 0.02);
+      this.lockGain.gain.setTargetAtTime(0.06 + pulse * 0.1, now, 0.02);
     } else if (lockState === 'locked') {
       this.lockOsc.type = 'triangle';
-      this.lockOsc.frequency.setTargetAtTime(1320, now, 0.015);
-      this.lockGain.gain.setTargetAtTime(0.14, now, 0.02);
+      this.lockOsc.frequency.setTargetAtTime(1480, now, 0.015);
+      this.lockGain.gain.setTargetAtTime(0.16, now, 0.02);
     } else {
       this.lockLfoTimer = 0;
       this.lockGain.gain.setTargetAtTime(0, now, 0.04);
     }
 
-    // 3. RWR Warning: fast urgent double-beep + synthesized warning tone when missile is homing on player
+    // 3. RWR Warning: urgent double-beep + synthesized warning pulse
     if (missileIncoming) {
       this.rwrTimer -= dt;
       if (this.rwrTimer <= 0) {
@@ -240,7 +274,6 @@ export class SoundManager {
           this.rwrTimer = 0.26;
           this.rwrStep = 2;
         } else {
-          // Synthesized low-mid warning pulse accent
           this.playTone(540, 0.11, 0.12, 'sawtooth');
           this.rwrTimer = 0.22;
           this.rwrStep = 0;
@@ -250,6 +283,86 @@ export class SoundManager {
       this.rwrTimer = 0;
       this.rwrStep = 0;
     }
+
+    // 4. GPWS PULL UP double-whoop chime
+    if (gpwsWarning && !missileIncoming) {
+      this.gpwsTimer -= dt;
+      if (this.gpwsTimer <= 0) {
+        if (this.gpwsStep === 0) {
+          this.playSweepTone(580, 960, 0.14, 0.18, 'sawtooth');
+          this.gpwsTimer = 0.18;
+          this.gpwsStep = 1;
+        } else {
+          this.playSweepTone(640, 1080, 0.15, 0.2, 'sawtooth');
+          this.gpwsTimer = 0.56;
+          this.gpwsStep = 0;
+        }
+      }
+    } else {
+      this.gpwsTimer = 0;
+      this.gpwsStep = 0;
+    }
+  }
+
+  private playSweepTone(fStart: number, fEnd: number, duration: number, volume: number, type: OscillatorType): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(fStart, now);
+    osc.frequency.exponentialRampToValueAtTime(fEnd, now + duration);
+    g.gain.setValueAtTime(volume, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  }
+
+  /**
+   * Crisp supersonic sonic boom pressure wave: brief silence/muffle dip
+   * followed by a deep sub-bass thump and air crack.
+   */
+  public playSonicBoom(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Brief transonic pressure dip before the boom hits
+    const normalGain = 0.36;
+    this.masterGain.gain.cancelScheduledValues(now);
+    this.masterGain.gain.setValueAtTime(normalGain * 0.25, now);
+    this.masterGain.gain.exponentialRampToValueAtTime(normalGain, now + 0.16);
+
+    // Delayed deep sub-bass thump
+    const boomTime = now + 0.09;
+    const sub = this.ctx.createOscillator();
+    const sg = this.ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(118, boomTime);
+    sub.frequency.exponentialRampToValueAtTime(26, boomTime + 0.65);
+    sg.gain.setValueAtTime(0.95, boomTime);
+    sg.gain.exponentialRampToValueAtTime(0.001, boomTime + 0.72);
+    sub.connect(sg);
+    sg.connect(this.masterGain);
+    sub.start(boomTime);
+    sub.stop(boomTime + 0.75);
+
+    // Crisp N-wave air crack
+    const crack = this.ctx.createBufferSource();
+    crack.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1850, boomTime);
+    filter.frequency.exponentialRampToValueAtTime(95, boomTime + 0.58);
+    const cg = this.ctx.createGain();
+    cg.gain.setValueAtTime(1.1, boomTime);
+    cg.gain.exponentialRampToValueAtTime(0.001, boomTime + 0.62);
+    crack.connect(filter);
+    filter.connect(cg);
+    cg.connect(this.masterGain);
+    crack.start(boomTime);
+    crack.stop(boomTime + 0.65);
   }
 
   private playTone(freq: number, duration: number, volume: number, type: OscillatorType): void {
@@ -287,18 +400,18 @@ export class SoundManager {
     src.start(now);
     src.stop(now + 0.058);
 
-    // Punchy low barrel thump
+    // Rotary M61 Vulcan mechanical buzz harmonic
     const thump = this.ctx.createOscillator();
     const tg = this.ctx.createGain();
     thump.type = 'sawtooth';
-    thump.frequency.setValueAtTime(165, now);
-    thump.frequency.exponentialRampToValueAtTime(62, now + 0.048);
-    tg.gain.setValueAtTime(0.24, now);
-    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.052);
+    thump.frequency.setValueAtTime(175, now);
+    thump.frequency.exponentialRampToValueAtTime(58, now + 0.052);
+    tg.gain.setValueAtTime(0.28, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
     thump.connect(tg);
     tg.connect(this.masterGain);
     thump.start(now);
-    thump.stop(now + 0.058);
+    thump.stop(now + 0.06);
   }
 
   /** Missile ignition crack + sweeping whoosh */
@@ -349,9 +462,10 @@ export class SoundManager {
     this.playTone(340, 0.065, 0.24, 'triangle');
   }
 
-  /** Crisp high hit confirmation tick */
+  /** Crisp high metallic hit confirmation tick */
   public playHit(): void {
-    this.playTone(1480, 0.04, 0.22, 'triangle');
+    this.playTone(1680, 0.036, 0.2, 'triangle');
+    this.playTone(2520, 0.024, 0.12, 'sine');
   }
 
   /** Deep layered explosion boom on kills */

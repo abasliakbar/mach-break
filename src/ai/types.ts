@@ -1,13 +1,14 @@
 import type * as THREE from 'three';
 
 /**
- * Phase 3 state-machine AI states:
- * - engage: Fast intercept toward player to start the merge
- * - pursue: Maneuver behind player's tail (six o'clock) & fire bursts/missiles
- * - evade: Hard high-G banking turns & flare deployment when missile is homing in
- * - break: Short peel-off after overshoot so planes don't collide
+ * Tactical dogfight AI states:
+ * - MERGE: High-speed head-on intercept into the merge
+ * - LAG_PURSUIT: Manuever behind player's six o'clock & fire predictive bursts/missiles
+ * - SCISSORS: Tight oscillating high-G turns when locked in close-quarters merge
+ * - EXTEND: Afterburner peel-away to rebuild energy & spacing
+ * - EVADE_MISSILE: Hard high-G banking jinks & decoy flare dump
  */
-export type AIState = 'engage' | 'pursue' | 'evade' | 'break';
+export type AIState = 'MERGE' | 'LAG_PURSUIT' | 'SCISSORS' | 'EXTEND' | 'EVADE_MISSILE';
 
 export interface FlightTarget {
   position: THREE.Vector3;

@@ -132,7 +132,7 @@ export class EnemyJet {
 
     const worldLocalUp = this.tmpVec2.copy(this.worldUp).applyQuaternion(this.tmpInvQuat);
     const currentBank = Math.atan2(worldLocalUp.x, worldLocalUp.y);
-    const isEvading = this.ai.state === 'evade';
+    const isEvading = this.ai.state === 'EVADE_MISSILE' || this.ai.state === 'SCISSORS';
     const desiredBank = Math.max(-1, Math.min(1, yawErr * 2.9)) * (isEvading ? 1.38 : 1.18);
 
     let bankErr = desiredBank - currentBank;
@@ -172,8 +172,8 @@ export class EnemyJet {
     if (this.position.y < exactGround + 60) {
       this.position.y = exactGround + 60;
       if (this.forward.y < 0.08) {
-        const lift = new THREE.Quaternion().setFromAxisAngle(this.right, 0.18);
-        this.quaternion.premultiply(lift).normalize();
+        this.tmpQuat.setFromAxisAngle(this.right, 0.18);
+        this.quaternion.premultiply(this.tmpQuat).normalize();
         this.syncBasis();
       }
     }

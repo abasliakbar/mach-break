@@ -4,10 +4,12 @@ import { EnemyJet } from '../entities/EnemyJet';
 import type { JetId } from '../entities/JetSpecs';
 import { PlayerJet } from '../entities/PlayerJet';
 import { BULLET_SPEED, WeaponManager } from '../entities/Weapons';
-import { HUD, type RadarBlip, type TargetHudItem } from '../ui/HUD';
+import { HUD, type RadarBlip, type RwrThreat, type TargetHudItem } from '../ui/HUD';
 import { CameraController } from './CameraController';
 import { Environment } from './Environment';
 import { InputManager } from './InputManager';
+import { ParticleSystems } from './ParticleSystems';
+import { PostProcessor, type PostEffectParams } from './PostProcessor';
 
 const CALLSIGNS = ['VIPER-1', 'GHOST-2', 'RED-3', 'KRAIT-4', 'TALON-5', 'BANDIT-6'];
 const RECORDS_KEY = 'mach_break_records_v1';
@@ -52,6 +54,8 @@ export class Game {
   private readonly environment: Environment;
   private readonly player: PlayerJet;
   private readonly weapons: WeaponManager;
+  private readonly particles: ParticleSystems;
+  private readonly postProcessor: PostProcessor;
   private readonly cameraController: CameraController;
   private readonly input: InputManager;
   private readonly hud: HUD;
@@ -76,16 +80,37 @@ export class Game {
   private paused = false;
   private helpVisible = false;
   private records: Records = loadRecords();
+  private hitStopTimer = 0;
+  private boomFlash = 0;
+  private hitFlash = 0;
+  private smoothCloudMist = 0;
 
   private readonly aimDir = new THREE.Vector3();
   private readonly tmpVec1 = new THREE.Vector3();
   private readonly tmpVec2 = new THREE.Vector3();
   private readonly tmpProj = new THREE.Vector3();
+  private readonly yawFwd = new THREE.Vector3();
+  private readonly yawRight = new THREE.Vector3();
+  private readonly camFwd = new THREE.Vector3();
+  private readonly sunWorldScratch = new THREE.Vector3();
+  private readonly rwrThreats: RwrThreat[] = [];
+  private readonly postParams: PostEffectParams = {
+    radialBlur: 0,
+    chromaOffset: 0,
+    gVignette: 0,
+    negGVignette: 0,
+    sunGlare: 0,
+    sunScreenX: 0.5,
+    sunScreenY: 0.5,
+    cloudMist: 0,
+    boomFlash: 0,
+  };
 
   private readonly handleResize = () => {
     const w = window.innerWidth || 1;
     const h = window.innerHeight || 1;
     this.renderer.setSize(w, h);
+    this.postProcessor.resize(w, h);
     this.cameraController.setAspect(w / h);
   };
 
@@ -95,7 +120,7 @@ export class Game {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
@@ -106,8 +131,10 @@ export class Game {
     this.environment = new Environment(this.scene);
     this.player = new PlayerJet(this.scene, 'f22');
     this.weapons = new WeaponManager(this.scene);
+    this.particles = new ParticleSystems(this.scene);
     this.cameraController = new CameraController(window.innerWidth / (window.innerHeight || 1));
     this.cameraController.reset(this.player);
+    this.postProcessor = new PostProcessor(this.renderer, window.innerWidth, window.innerHeight);
 
     this.audio = new SoundManager();
 
@@ -162,6 +189,12 @@ export class Game {
       },
       onHelpToggle: () => {
         this.toggleHelp();
+      },
+      onCobra: () => {
+        if (!this.started || this.paused || this.gameOver) return;
+        if (this.player.triggerCobra()) {
+          this.cameraController.triggerShockwave(0.6);
+        }
       },
     });
 
@@ -228,6 +261,10 @@ export class Game {
     for (const e of this.enemies) e.dispose();
     this.enemies.length = 0;
     this.weapons.clear();
+    this.particles.clear();
+    this.hitStopTimer = 0;
+    this.boomFlash = 0;
+    this.hitFlash = 0;
     this.lockTarget = null;
     this.lockProgress = 0;
     this.lockState = 'none';
@@ -255,6 +292,10 @@ export class Game {
     for (const e of this.enemies) e.dispose();
     this.enemies.length = 0;
     this.weapons.clear();
+    this.particles.clear();
+    this.hitStopTimer = 0;
+    this.boomFlash = 0;
+    this.hitFlash = 0;
     this.lockTarget = null;
     this.lockProgress = 0;
     this.lockState = 'none';
@@ -442,15 +483,21 @@ export class Game {
       this.lockState = 'none';
     }
 
-    // Project target diamonds
+    // Project target diamonds & off-screen directional arrow angles
     const targetItems: TargetHudItem[] = [];
     for (const enemy of this.enemies) {
       if (!enemy.alive) continue;
+      this.tmpVec1.copy(enemy.position).sub(this.player.position);
+      const distM = this.tmpVec1.length();
       this.tmpProj.copy(enemy.position).project(this.cameraController.camera);
-      const visible = this.tmpProj.z > -1 && this.tmpProj.z < 1;
+      const inFront = this.tmpProj.z > -1 && this.tmpProj.z < 1;
       const sx = (this.tmpProj.x * 0.5 + 0.5) * w;
       const sy = (-this.tmpProj.y * 0.5 + 0.5) * h;
-      const distM = enemy.position.distanceTo(this.player.position);
+
+      // Relative screen-edge bearing (works even when enemy is directly behind player)
+      const relX = this.tmpVec1.dot(this.player.right);
+      const relY = this.tmpVec1.dot(this.player.up);
+      const edgeAngle = Math.atan2(relX, relY);
 
       let state: 'searching' | 'locking' | 'locked' = 'searching';
       if (enemy === this.lockTarget) {
@@ -465,7 +512,8 @@ export class Game {
         distanceM: distM,
         hpRatio: enemy.hp / enemy.maxHp,
         lockState: state,
-        visible,
+        visible: inFront,
+        edgeAngle,
       });
     }
 
@@ -509,8 +557,13 @@ export class Game {
             if (killed) {
               this.player.score += 150;
               this.player.kills++;
-              this.weapons.spawnExplosion(enemy.position, 1.35);
+              this.weapons.spawnExplosion(enemy.position, 1.55);
+              this.particles.emitDebrisBurst(enemy.position, 32, 85);
               this.audio.playExplosion();
+              this.hitStopTimer = 0.14;
+              this.cameraController.triggerShockwave(0.85);
+            } else {
+              this.particles.emitDebrisBurst(b.position, 6, 40);
             }
             hit = true;
             break;
@@ -523,6 +576,7 @@ export class Game {
       } else if (this.started && !this.gameOver && b.position.distanceToSquared(this.player.position) < 10 * 10) {
         const dmg = b.damage * this.player.spec.armorMultiplier;
         this.player.hp = Math.max(0, this.player.hp - dmg);
+        this.hitFlash = Math.min(1, this.hitFlash + 0.55);
         this.weapons.spawnHitSpark(b.position);
         this.scene.remove(b.mesh);
         this.weapons.bullets.splice(i, 1);
@@ -543,8 +597,11 @@ export class Game {
             enemy.applyDamage(120);
             this.player.score += 250;
             this.player.kills++;
-            this.weapons.spawnExplosion(enemy.position, 1.65);
+            this.weapons.spawnExplosion(enemy.position, 1.85);
+            this.particles.emitDebrisBurst(enemy.position, 44, 110);
             this.audio.playExplosion();
+            this.hitStopTimer = 0.15;
+            this.cameraController.triggerShockwave(1.0);
             this.tmpProj.copy(enemy.position).project(this.cameraController.camera);
             this.hud.flashHitMarker(
               (this.tmpProj.x * 0.5 + 0.5) * (window.innerWidth || 1),
@@ -561,7 +618,10 @@ export class Game {
       } else if (this.started && !this.gameOver && !m.flareDistracted && m.position.distanceToSquared(this.player.position) < 14 * 14) {
         const dmg = 28 * this.player.spec.armorMultiplier;
         this.player.hp = Math.max(0, this.player.hp - dmg);
+        this.hitFlash = 0.9;
+        this.cameraController.triggerShockwave(0.9);
         this.weapons.spawnExplosion(this.player.position, 0.9);
+        this.particles.emitDebrisBurst(this.player.position, 22, 65);
         this.audio.playExplosion();
         this.scene.remove(m.mesh);
         this.weapons.missiles.splice(i, 1);
@@ -582,13 +642,22 @@ export class Game {
 
     const rawDt = (timestamp - this.lastTimestamp) / 1000;
     this.lastTimestamp = timestamp;
-    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    const realDt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
     // Freeze simulation cleanly while paused or viewing help manual during flight
     if (this.started && (this.paused || (this.helpVisible && !this.gameOver))) {
-      this.renderer.render(this.scene, this.cameraController.camera);
+      this.postProcessor.render(this.scene, this.cameraController.camera, this.postParams);
       return;
     }
+
+    // Cinematic kill-cam / slow-mo hit-stop feel (0.15s brief slow-mo impact)
+    let dt = realDt;
+    if (this.hitStopTimer > 0) {
+      this.hitStopTimer = Math.max(0, this.hitStopTimer - realDt);
+      dt = realDt * 0.18;
+    }
+    this.boomFlash = Math.max(0, this.boomFlash - realDt * 2.4);
+    this.hitFlash = Math.max(0, this.hitFlash - realDt * 3.2);
 
     this.cannonFireCooldown = Math.max(0, this.cannonFireCooldown - dt);
     this.missileFireCooldown = Math.max(0, this.missileFireCooldown - dt);
@@ -597,6 +666,13 @@ export class Game {
     this.cameraController.getAimWorldDirection(this.input.state.aimX, this.input.state.aimY, this.aimDir);
     const isCockpit = this.started && this.cameraController.mode === 'cockpit';
     const telemetry = this.player.update(dt, this.input.state, this.aimDir, isCockpit);
+
+    // Trigger sonic boom audio + pressure wave camera kick when crossing Mach 1.0 upward
+    if (telemetry.justBrokeMach1) {
+      this.audio.playSonicBoom();
+      this.cameraController.triggerShockwave(1.1);
+      this.boomFlash = 1.0;
+    }
 
     if (this.started && !this.gameOver && this.input.state.fireCannon) {
       this.tryFireCannon();
@@ -685,8 +761,10 @@ export class Game {
 
     // Build radar blips in player's horizontal reference frame
     const radarBlips: RadarBlip[] = [];
-    const yawFwd = new THREE.Vector3(this.player.forward.x, 0, this.player.forward.z).normalize();
-    const yawRight = new THREE.Vector3(-yawFwd.z, 0, yawFwd.x);
+    this.yawFwd.set(this.player.forward.x, 0, this.player.forward.z).normalize();
+    this.yawRight.set(-this.yawFwd.z, 0, this.yawFwd.x);
+    const yawFwd = this.yawFwd;
+    const yawRight = this.yawRight;
 
     for (const enemy of this.enemies) {
       if (!enemy.alive) continue;
@@ -698,21 +776,37 @@ export class Game {
       });
     }
 
+    const speedNorm = Math.max(0, Math.min(1, (telemetry.speedKmh - this.player.spec.minSpeedKmh) / (this.player.spec.maxAbSpeedKmh - this.player.spec.minSpeedKmh)));
+    this.particles.update(
+      dt,
+      this.cameraController.camera.position,
+      this.player.velocity,
+      this.player.position,
+      this.player.forward,
+      this.player.right,
+      speedNorm,
+      this.started && telemetry.afterburner
+    );
+
     let missileIncoming = false;
+    this.rwrThreats.length = 0;
     for (const m of this.weapons.missiles) {
       if (!m.fromPlayer && !m.flareDistracted) {
         missileIncoming = true;
         this.tmpVec1.copy(m.position).sub(this.player.position);
+        const relX = this.tmpVec1.dot(yawRight);
+        const relZ = -this.tmpVec1.dot(yawFwd);
         radarBlips.push({
-          relX: this.tmpVec1.dot(yawRight),
-          relZ: -this.tmpVec1.dot(yawFwd),
+          relX,
+          relZ,
           kind: 'missile',
         });
+        this.rwrThreats.push({ angleRad: Math.atan2(relX, -relZ) });
       }
     }
 
     this.hud.update(
-      dt,
+      realDt,
       telemetry,
       this.input.state.mousePxX,
       this.input.state.mousePxY,
@@ -727,15 +821,54 @@ export class Game {
       radarBlips,
       this.player.spec.lockRange,
       this.lockState,
-      missileIncoming
+      missileIncoming,
+      this.rwrThreats
     );
 
     if (this.started) {
-      const speedNorm = Math.max(0, Math.min(1, (telemetry.speedKmh - this.player.spec.minSpeedKmh) / (this.player.spec.maxAbSpeedKmh - this.player.spec.minSpeedKmh)));
-      this.audio.update(dt, speedNorm, telemetry.throttle, telemetry.afterburner, isCockpit, this.lockState, missileIncoming);
+      const altRatio = Math.max(0, Math.min(1, telemetry.altitudeM / 4200));
+      this.audio.update(
+        realDt,
+        speedNorm,
+        telemetry.throttle,
+        telemetry.afterburner,
+        isCockpit,
+        this.lockState,
+        missileIncoming,
+        telemetry.gpwsWarning,
+        altRatio
+      );
     }
 
-    this.renderer.render(this.scene, this.cameraController.camera);
+    // Update single-pass GLSL post-processing uniforms
+    const targetMist = this.started ? this.environment.getCloudDensityAt(this.cameraController.camera.position) : 0;
+    this.smoothCloudMist = THREE.MathUtils.damp(this.smoothCloudMist, targetMist, 5.5, realDt);
+
+    this.cameraController.camera.getWorldDirection(this.camFwd);
+    const sunDot = this.camFwd.dot(this.environment.sunDirection);
+    const sunGlare = sunDot > 0.35 ? Math.pow((sunDot - 0.35) / 0.65, 2.0) : 0;
+    this.sunWorldScratch
+      .copy(this.cameraController.camera.position)
+      .addScaledVector(this.environment.sunDirection, 8000)
+      .project(this.cameraController.camera);
+
+    this.postParams.radialBlur = this.started
+      ? Math.min(1, Math.max(0, (speedNorm - 0.42) * 1.1) + (telemetry.afterburner ? 0.38 : 0) + (telemetry.supersonic ? 0.32 : 0))
+      : 0;
+    this.postParams.chromaOffset = this.started
+      ? Math.min(1, (telemetry.afterburner ? 0.25 : 0) + (telemetry.supersonic ? 0.35 : 0) + this.boomFlash * 0.85)
+      : 0;
+    this.postParams.gVignette = this.started
+      ? Math.min(1, Math.max(0, (telemetry.gForce - 3.0) * 0.16) + (telemetry.cobraActive ? 0.45 : 0))
+      : 0;
+    this.postParams.negGVignette = Math.min(1, Math.max(0, -telemetry.gForce * 0.42) + this.hitFlash * 0.72);
+    this.postParams.sunGlare = sunGlare;
+    this.postParams.sunScreenX = this.sunWorldScratch.x * 0.5 + 0.5;
+    this.postParams.sunScreenY = this.sunWorldScratch.y * 0.5 + 0.5;
+    this.postParams.cloudMist = this.smoothCloudMist;
+    this.postParams.boomFlash = this.boomFlash;
+
+    this.postProcessor.render(this.scene, this.cameraController.camera, this.postParams);
   };
 
   public dispose(): void {
@@ -744,6 +877,8 @@ export class Game {
     this.input.dispose();
     this.audio.dispose();
     this.weapons.clear();
+    this.particles.clear();
+    this.postProcessor.dispose();
     for (const e of this.enemies) e.dispose();
     this.renderer.dispose();
   }

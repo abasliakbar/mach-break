@@ -11,6 +11,11 @@ export interface TargetHudItem {
   hpRatio: number;
   lockState: 'searching' | 'locking' | 'locked';
   visible: boolean;
+  edgeAngle?: number; // Radians for off-screen edge arrow
+}
+
+export interface RwrThreat {
+  angleRad: number; // 0 = ahead, +PI/2 = right, PI = behind
 }
 
 export interface RadarBlip {
@@ -41,6 +46,12 @@ export class HUD {
   private readonly leadLine: SVGLineElement;
   private readonly hitMarker: HTMLElement;
   private readonly targetLayer: HTMLElement;
+  private readonly edgeLayer: HTMLElement;
+  private readonly rwrRingEl: HTMLElement;
+  private readonly rwrArrowsEl: HTMLElement;
+  private readonly gpwsEl: HTMLElement;
+  private readonly canopyGlassEl: HTMLElement;
+  private readonly machBadgeEl: HTMLElement;
   private readonly pitchWrap: HTMLElement;
   private readonly pitchInner: HTMLElement;
 
@@ -90,7 +101,10 @@ export class HUD {
   private readonly radarCtx: CanvasRenderingContext2D;
 
   private readonly targetPool = new Map<number, HTMLElement>();
+  private readonly edgePool = new Map<number, HTMLElement>();
   private hitTimer = 0;
+  private telemetryTimer = 0;
+  private readonly telemetryInterval = 0.055; // ~18 Hz DOM text/bar & radar updates
 
   private readonly headingPxPerDeg = 3.2;
   private readonly pitchPxPerDeg = 5.2;
@@ -131,12 +145,28 @@ export class HUD {
     this.root.innerHTML = `
       <div class="hud-layer hidden" id="hud-layer">
         <div class="speed-vignette" id="speed-vignette"></div>
+        <div class="canopy-glass" id="canopy-glass"></div>
 
-        <!-- Projected target lock-on diamonds -->
+        <!-- Projected target lock-on diamonds & off-screen directional arrows -->
         <div class="target-layer" id="target-layer"></div>
+        <div class="target-layer" id="edge-layer"></div>
 
-        <!-- Lead Indicator circle ahead of closest target -->
-        <div class="lead-indicator" id="lead-indicator"></div>
+        <!-- Center Threat RWR Bearing Ring -->
+        <div class="rwr-ring" id="rwr-ring">
+          <div id="rwr-arrows"></div>
+        </div>
+
+        <!-- Smooth Anti-Aliased SVG Lead Pipper -->
+        <div class="lead-indicator" id="lead-indicator">
+          <svg viewBox="0 0 36 36" width="36" height="36">
+            <circle cx="18" cy="18" r="13" fill="none" stroke="rgba(255, 224, 92, 0.94)" stroke-width="1.8" />
+            <circle cx="18" cy="18" r="2.1" fill="rgba(255, 240, 160, 0.98)" />
+            <line x1="18" y1="1" x2="18" y2="5" stroke="rgba(255, 224, 92, 0.9)" stroke-width="1.6" />
+            <line x1="18" y1="31" x2="18" y2="35" stroke="rgba(255, 224, 92, 0.9)" stroke-width="1.6" />
+            <line x1="1" y1="18" x2="5" y2="18" stroke="rgba(255, 224, 92, 0.9)" stroke-width="1.6" />
+            <line x1="31" y1="18" x2="35" y2="18" stroke="rgba(255, 224, 92, 0.9)" stroke-width="1.6" />
+          </svg>
+        </div>
 
         <!-- Connector line between nose boresight & mouse aim reticle -->
         <svg class="lead-line">
@@ -252,8 +282,15 @@ export class HUD {
           <div class="wave-banner-sub" id="wave-banner-sub">+HP · +MISSILES · +FLARES</div>
         </div>
 
-        <!-- Warnings -->
+        <!-- Warnings & Supersonic Badge -->
+        <div class="supersonic-badge" id="mach-badge">MACH 1+</div>
         <div class="hud-warning" id="hud-warning">PULL UP · LOW ALTITUDE</div>
+        <div class="gpws-chevron" id="gpws-chevron">
+          <svg viewBox="0 0 64 26" width="56" height="22">
+            <path d="M8 20 L32 4 L56 20" fill="none" stroke="rgba(255, 204, 72, 0.96)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>PULL UP</span>
+        </div>
         <div class="lock-status-banner" id="lock-banner"></div>
 
         <!-- Bottom-left Circular Radar + Compact Key Legend -->
@@ -268,7 +305,7 @@ export class HUD {
             <span><kbd>F</kbd> FLARES</span>
             <span><kbd>W</kbd><kbd>S</kbd> THR · <kbd>SHF</kbd> AB</span>
             <span><kbd>A</kbd><kbd>D</kbd> ROLL · <kbd>Q</kbd><kbd>E</kbd> YAW</span>
-            <span><kbd>C</kbd> CAM · <kbd>V</kbd> MUTE · <kbd>H</kbd> HELP · <kbd>ESC</kbd> PAUSE</span>
+            <span><kbd>C</kbd> CAM · <kbd>X</kbd> COBRA · <kbd>V</kbd> MUTE · <kbd>H</kbd> HELP</span>
           </div>
         </div>
 
@@ -348,6 +385,7 @@ export class HUD {
             <div class="ctrl-item"><span>Manual Roll</span><kbd>A / D</kbd></div>
             <div class="ctrl-item"><span>Pause Menu</span><kbd>ESC</kbd></div>
             <div class="ctrl-item"><span>Manual Yaw</span><kbd>Q / E</kbd></div>
+            <div class="ctrl-item"><span>Cobra (Su57/F22)</span><kbd>X</kbd></div>
             <div class="ctrl-item"><span>Reset Position</span><kbd>BKSP</kbd></div>
           </div>
           <button class="btn-launch" id="btn-close-help" type="button">CLOSE [H]</button>
@@ -380,6 +418,12 @@ export class HUD {
     this.leadLine = this.root.querySelector('#lead-line') as unknown as SVGLineElement;
     this.hitMarker = this.root.querySelector('#hit-marker')!;
     this.targetLayer = this.root.querySelector('#target-layer')!;
+    this.edgeLayer = this.root.querySelector('#edge-layer')!;
+    this.rwrRingEl = this.root.querySelector('#rwr-ring')!;
+    this.rwrArrowsEl = this.root.querySelector('#rwr-arrows')!;
+    this.gpwsEl = this.root.querySelector('#gpws-chevron')!;
+    this.canopyGlassEl = this.root.querySelector('#canopy-glass')!;
+    this.machBadgeEl = this.root.querySelector('#mach-badge')!;
     this.pitchWrap = this.root.querySelector('#pitch-wrap')!;
     this.pitchInner = this.root.querySelector('#pitch-inner')!;
 
@@ -533,6 +577,7 @@ export class HUD {
   public setCameraMode(mode: CameraMode): void {
     this.camModeEl.textContent = mode === 'cockpit' ? 'COCKPIT' : 'CHASE';
     this.pitchWrap.classList.toggle('cockpit', mode === 'cockpit');
+    this.canopyGlassEl.classList.toggle('active', mode === 'cockpit');
   }
 
   public setMuted(muted: boolean): void {
@@ -673,7 +718,8 @@ export class HUD {
     radarBlips: RadarBlip[],
     lockRange: number,
     overallLockState: 'none' | 'searching' | 'locking' | 'locked',
-    missileIncoming: boolean
+    missileIncoming: boolean,
+    rwrThreats: RwrThreat[] = []
   ): void {
     // Hit marker fade
     if (this.hitTimer > 0) {
@@ -711,7 +757,14 @@ export class HUD {
       this.leadIndicator.style.opacity = '0';
     }
 
-    // Target diamonds
+    // Target diamonds + clamped off-screen directional edge arrows
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const padX = Math.max(46, cx - 54);
+    const padY = Math.max(46, cy - 54);
+
     const activeIds = new Set<number>();
     for (const item of targets) {
       activeIds.add(item.id);
@@ -727,14 +780,46 @@ export class HUD {
         this.targetLayer.appendChild(el);
         this.targetPool.set(item.id, el);
       }
-      el.style.display = item.visible ? 'flex' : 'none';
-      if (item.visible) {
+
+      const onScreen =
+        item.visible &&
+        item.screenX > 24 &&
+        item.screenX < w - 24 &&
+        item.screenY > 24 &&
+        item.screenY < h - 24;
+
+      el.style.display = onScreen ? 'flex' : 'none';
+      if (onScreen) {
         el.style.left = `${item.screenX}px`;
         el.style.top = `${item.screenY}px`;
         el.className = `target-box ${item.lockState}`;
         el.querySelector('.t-call')!.textContent = item.lockState === 'locked' ? 'LOCKED' : item.callsign;
         el.querySelector('.t-dist')!.textContent = `${Math.round(item.distanceM)}m`;
         (el.querySelector('.target-hp-fill') as HTMLElement).style.width = `${Math.max(0, item.hpRatio * 100)}%`;
+      }
+
+      // Off-screen directional arrow clamped cleanly to viewport border
+      let arrowEl = this.edgePool.get(item.id);
+      if (!arrowEl) {
+        arrowEl = document.createElement('div');
+        arrowEl.className = 'edge-arrow';
+        this.edgeLayer.appendChild(arrowEl);
+        this.edgePool.set(item.id, arrowEl);
+      }
+      if (!onScreen && item.edgeAngle !== undefined) {
+        const dx = Math.sin(item.edgeAngle);
+        const dy = -Math.cos(item.edgeAngle);
+        const scale = Math.min(
+          Math.abs(dx) > 0.001 ? padX / Math.abs(dx) : 9999,
+          Math.abs(dy) > 0.001 ? padY / Math.abs(dy) : 9999
+        );
+        arrowEl.style.display = 'block';
+        arrowEl.style.left = `${cx + dx * scale - 7}px`;
+        arrowEl.style.top = `${cy + dy * scale - 6.5}px`;
+        arrowEl.style.transform = `rotate(${(item.edgeAngle * 180) / Math.PI}deg)`;
+        arrowEl.classList.toggle('locked', item.lockState === 'locked');
+      } else {
+        arrowEl.style.display = 'none';
       }
     }
     for (const [id, el] of this.targetPool.entries()) {
@@ -743,6 +828,28 @@ export class HUD {
         this.targetPool.delete(id);
       }
     }
+    for (const [id, el] of this.edgePool.entries()) {
+      if (!activeIds.has(id)) {
+        el.remove();
+        this.edgePool.delete(id);
+      }
+    }
+
+    // Threat RWR ring arrows pointing to incoming missiles
+    this.rwrRingEl.classList.toggle('active', rwrThreats.length > 0);
+    if (rwrThreats.length > 0) {
+      let html = '';
+      for (let i = 0; i < rwrThreats.length; i++) {
+        const deg = (rwrThreats[i].angleRad * 180) / Math.PI;
+        html += `<div class="rwr-arrow" style="transform: rotate(${deg}deg) translate(-7px, -124px);"></div>`;
+      }
+      this.rwrArrowsEl.innerHTML = html;
+    }
+
+    // Throttle heavy DOM text, tape transforms & radar redraw to ~18 Hz (reticles stay 60 Hz)
+    this.telemetryTimer += dt;
+    if (this.telemetryTimer < this.telemetryInterval) return;
+    this.telemetryTimer = 0;
 
     // Heading compass, pitch ladder & vertical tapes
     const hdg = Math.round(t.headingDeg) % 360;
@@ -793,12 +900,16 @@ export class HUD {
     this.flareCountEl.textContent = `${t.flares} / ${t.maxFlares}`;
     this.flareCountEl.classList.toggle('empty', t.flares === 0);
 
-    // Warning banner priority: incoming missile > low altitude
+    // Warning banner priority: incoming missile > GPWS > low altitude
+    this.gpwsEl.classList.toggle('active', t.gpwsWarning && !missileIncoming);
+    this.machBadgeEl.classList.toggle('active', t.supersonic || t.cobraActive);
+    this.machBadgeEl.textContent = t.cobraActive ? 'COBRA · POST-STALL' : `MACH ${t.mach.toFixed(2)}`;
+
     if (missileIncoming) {
       this.warningEl.textContent = 'MISSILE INCOMING · PRESS [F] FLARES';
       this.warningEl.classList.add('active');
-    } else if (t.lowAltitudeWarning) {
-      this.warningEl.textContent = 'PULL UP · LOW ALTITUDE';
+    } else if (t.lowAltitudeWarning && !t.gpwsWarning) {
+      this.warningEl.textContent = 'LOW ALTITUDE · TERRAIN';
       this.warningEl.classList.add('active');
     } else {
       this.warningEl.classList.remove('active');

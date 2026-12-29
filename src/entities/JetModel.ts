@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getJetSurfaceMaps } from '../engine/TerrainTextures';
 import { JET_SPECS, type JetId, type JetSpec } from './JetSpecs';
 
 export interface JetVisualRig {
@@ -16,7 +17,14 @@ export interface JetVisualRig {
     ring: THREE.Mesh;
     light: THREE.PointLight;
   }[];
-  updateEffects: (time: number, throttle: number, afterburner: boolean, dt: number) => void;
+  updateEffects: (
+    time: number,
+    throttle: number,
+    afterburner: boolean,
+    dt: number,
+    mach?: number,
+    aoaVapor?: number
+  ) => void;
   triggerMuzzleFlash: () => void;
 }
 
@@ -146,22 +154,33 @@ export function buildFighterJet(jetId: JetId = 'f22', palette?: PaletteOverride)
   const airframe = new THREE.Group();
   root.add(airframe);
 
+  const jetMaps = getJetSurfaceMaps(256);
+
   const bodyMat = new THREE.MeshStandardMaterial({
     color: palette?.primaryColor ?? spec.primaryColor,
-    metalness: 0.58,
-    roughness: 0.34,
+    metalness: 0.62,
+    roughness: 0.32,
+    bumpMap: jetMaps.bumpMap,
+    bumpScale: 0.035,
+    roughnessMap: jetMaps.roughnessMap,
     flatShading: true,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: palette?.accentColor ?? spec.accentColor,
-    metalness: 0.62,
+    metalness: 0.66,
     roughness: 0.28,
+    bumpMap: jetMaps.bumpMap,
+    bumpScale: 0.03,
+    roughnessMap: jetMaps.roughnessMap,
     flatShading: true,
   });
   const darkTrimMat = new THREE.MeshStandardMaterial({
     color: palette?.trimColor ?? spec.trimColor,
-    metalness: 0.66,
-    roughness: 0.42,
+    metalness: 0.68,
+    roughness: 0.4,
+    bumpMap: jetMaps.bumpMap,
+    bumpScale: 0.025,
+    roughnessMap: jetMaps.roughnessMap,
     flatShading: true,
   });
   const stripeMat = new THREE.MeshStandardMaterial({
@@ -566,14 +585,109 @@ export function buildFighterJet(jetId: JetId = 'f22', palette?: PaletteOverride)
   cockpitFrame.visible = false;
   root.add(cockpitFrame);
 
+  // Translucent shimmering Prandtl–Glauert transonic vapor cone (Mach 0.96 .. 1.04)
+  const coneGeo = new THREE.ConeGeometry(4.8, 7.6, 28, 1, true);
+  coneGeo.rotateX(-Math.PI / 2);
+  const coneMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uIntensity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalV;
+      void main() {
+        vUv = uv;
+        vNormalV = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uIntensity;
+      varying vec2 vUv;
+      varying vec3 vNormalV;
+
+      void main() {
+        if (uIntensity <= 0.005) discard;
+        // Soft shimmering leading edge + fade toward rear skirt
+        float rim = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.15, vUv.y);
+        float streak = 0.65 + 0.35 * sin(vUv.x * 48.0 + uTime * 22.0) * cos(vUv.y * 18.0 - uTime * 14.0);
+        float fresnel = pow(1.0 - abs(vNormalV.z), 1.4);
+        float alpha = rim * streak * (0.42 + fresnel * 0.58) * uIntensity;
+        vec3 col = mix(vec3(0.84, 0.94, 1.0), vec3(1.0, 1.0, 1.0), fresnel);
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.72));
+      }
+    `,
+  });
+  const vaporCone = new THREE.Mesh(coneGeo, coneMat);
+  vaporCone.position.set(0, 0.08, 1.6);
+  vaporCone.visible = false;
+  airframe.add(vaporCone);
+
+  // Over-wing condensation vapor sheets (intensify dynamically with high G / AoA / speed)
+  const wingVaporMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uIntensity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uIntensity;
+      varying vec2 vUv;
+      void main() {
+        if (uIntensity <= 0.005) discard;
+        float edge = sin(vUv.x * 3.14159) * smoothstep(0.0, 0.35, vUv.y) * smoothstep(1.0, 0.1, vUv.y);
+        float wisps = 0.65 + 0.35 * sin(vUv.y * 16.0 - uTime * 18.0 + vUv.x * 9.0);
+        gl_FragColor = vec4(0.92, 0.97, 1.0, edge * wisps * uIntensity * 0.58);
+      }
+    `,
+  });
+  const wingVaporGroup = new THREE.Group();
+  for (const side of [-1, 1]) {
+    const sheetGeo = new THREE.PlaneGeometry(4.4, 5.2, 1, 1);
+    sheetGeo.rotateX(-Math.PI / 2);
+    const sheet = new THREE.Mesh(sheetGeo, wingVaporMat);
+    sheet.position.set(side * 2.8, 0.38, 0.85);
+    sheet.rotation.z = side * -0.06;
+    sheet.rotation.y = side * 0.25;
+    wingVaporGroup.add(sheet);
+  }
+  wingVaporGroup.visible = false;
+  airframe.add(wingVaporGroup);
+
   let currentFlame = 0.35;
   let flashTimer = 0;
+  let smoothCone = 0;
+  let smoothWingVapor = 0;
 
   const triggerMuzzleFlash = () => {
     flashTimer = 0.05;
   };
 
-  const updateEffects = (time: number, throttle: number, afterburner: boolean, dt: number) => {
+  const updateEffects = (
+    time: number,
+    throttle: number,
+    afterburner: boolean,
+    dt: number,
+    mach = 0.7,
+    aoaVapor = 0
+  ) => {
     const targetFlame = afterburner ? 1.55 : 0.12 + throttle * 0.58;
     currentFlame += (targetFlame - currentFlame) * Math.min(1, dt * 10);
 
@@ -599,6 +713,24 @@ export function buildFighterJet(jetId: JetId = 'f22', palette?: PaletteOverride)
       ab.light.intensity = afterburner ? 4.5 * flicker : throttle * 1.4;
       ab.light.color.set(afterburner ? '#8bd0ff' : '#ff8f3a');
     }
+
+    // Prandtl–Glauert cone peaks crisply right across Mach 0.96 .. 1.04
+    const coneDist = Math.abs(mach - 1.0);
+    const targetCone = coneDist < 0.065 ? Math.max(0, 1.0 - coneDist / 0.065) : 0;
+    smoothCone = THREE.MathUtils.damp(smoothCone, targetCone, 11.0, dt);
+    coneMat.uniforms.uTime.value = time;
+    coneMat.uniforms.uIntensity.value = smoothCone;
+    vaporCone.visible = smoothCone > 0.015;
+    if (vaporCone.visible) {
+      const s = 0.85 + smoothCone * 0.38;
+      vaporCone.scale.set(s, s, 0.9 + smoothCone * 0.35);
+    }
+
+    // Dynamic over-wing condensation vapor sheets
+    smoothWingVapor = THREE.MathUtils.damp(smoothWingVapor, Math.max(0, Math.min(1, aoaVapor)), 8.5, dt);
+    wingVaporMat.uniforms.uTime.value = time;
+    wingVaporMat.uniforms.uIntensity.value = smoothWingVapor;
+    wingVaporGroup.visible = smoothWingVapor > 0.02;
 
     if (flashTimer > 0) {
       flashTimer = Math.max(0, flashTimer - dt);
