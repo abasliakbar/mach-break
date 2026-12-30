@@ -8,6 +8,7 @@ import { HUD, type RadarBlip, type RwrThreat, type TargetHudItem } from '../ui/H
 import { CameraController } from './CameraController';
 import { Environment } from './Environment';
 import { InputManager } from './InputManager';
+import { Carrier } from './Carrier';
 import { ParticleSystems } from './ParticleSystems';
 import { PostProcessor, type PostEffectParams } from './PostProcessor';
 
@@ -62,6 +63,13 @@ export class Game {
   private readonly audio: SoundManager;
 
   private readonly enemies: EnemyJet[] = [];
+  private readonly carrier: Carrier;
+
+  // Carrier trap tolerances (forgiving Top Gun-style pit stop)
+  private readonly TRAP_MAX_SPEED_KMH = 180 / 0.539957; // 180 kt
+  private readonly TRAP_MAX_SINK_MPS = 12 / 3.28084; // 12 ft/s
+  private readonly TRAP_HEADING_DEG = 25;
+
   private nextEnemyId = 1;
   private cannonFireCooldown = 0;
   private missileFireCooldown = 0;
@@ -84,6 +92,7 @@ export class Game {
   private boomFlash = 0;
   private hitFlash = 0;
   private smoothCloudMist = 0;
+  private wasAfterburner = false;
 
   private readonly aimDir = new THREE.Vector3();
   private readonly tmpVec1 = new THREE.Vector3();
@@ -129,6 +138,8 @@ export class Game {
 
     this.scene = new THREE.Scene();
     this.environment = new Environment(this.scene);
+    this.carrier = new Carrier();
+    this.scene.add(this.carrier.root);
     this.player = new PlayerJet(this.scene, 'f22');
     this.weapons = new WeaponManager(this.scene);
     this.particles = new ParticleSystems(this.scene);
@@ -195,6 +206,11 @@ export class Game {
         if (this.player.triggerCobra()) {
           this.cameraController.triggerShockwave(0.6);
         }
+      },
+      onToggleLandingGear: () => {
+        if (!this.started || this.paused || this.gameOver) return;
+        const gearDown = this.player.toggleLandingGear();
+        this.hud.setLandingGear?.(gearDown);
       },
     });
 
@@ -327,6 +343,14 @@ export class Game {
     this.hud.hideWaveBanner();
     const isNewRecord = this.updateRecords();
     this.hud.showGameOver(this.player.score, this.player.wave, this.player.kills, isNewRecord);
+  }
+
+  private performTrap(): void {
+    this.player.arrest(this.carrier.position, this.carrier.heading);
+    this.player.hp = 100;
+    this.player.missiles = this.player.maxMissiles;
+    this.player.flares = this.player.maxFlares;
+    this.hud.showTrapBanner();
   }
 
   private spawnWave(wave: number): void {
@@ -667,6 +691,53 @@ export class Game {
     const isCockpit = this.started && this.cameraController.mode === 'cockpit';
     const telemetry = this.player.update(dt, this.input.state, this.aimDir, isCockpit);
 
+    // Carrier approach beacon cue (feeds the HUD and the trap detector)
+    const carrierCue = this.carrier.getApproachCue(
+      this.player.position,
+      this.player.forward,
+      -this.player.velocity.y, // positive = descending
+      this.player.gearDown
+    );
+
+    // Carrier landing trap / arrest (forgiving Top Gun-style pit stop)
+    if (
+      this.started &&
+      !this.gameOver &&
+      !this.player.arrested &&
+      this.player.gearDown
+    ) {
+      const headingDiffDeg = Math.abs(
+        THREE.MathUtils.radToDeg(this.player.forward.angleTo(this.carrier.heading))
+      );
+      const sinkRateMps = -this.player.velocity.y; // positive = descending
+      const overDeck = this.carrier.isTrapZone(this.player.position);
+      const speedOk = this.player.speedKmh < this.TRAP_MAX_SPEED_KMH;
+      const headingOk = headingDiffDeg < this.TRAP_HEADING_DEG;
+      const sinkOk = sinkRateMps < this.TRAP_MAX_SINK_MPS;
+
+      if (carrierCue && overDeck && speedOk && headingOk && sinkOk) {
+        this.performTrap();
+      }
+    }
+
+    // While arrested on the carrier deck: hold position & heading, allow relaunch
+    if (this.player.arrested) {
+      this.player.position.copy(this.carrier.position);
+      this.player.position.y = this.carrier.deckTopY;
+      const noseFwd = new THREE.Vector3(0, 0, -1);
+      this.player.quaternion.setFromUnitVectors(noseFwd, this.carrier.heading);
+      this.player.syncBasis();
+      this.player.speedKmh = 0;
+      this.player.velocity.set(0, 0, 0);
+
+      const wantsLaunch = this.input.state.afterburner && !this.wasAfterburner;
+      this.wasAfterburner = this.input.state.afterburner;
+      if (wantsLaunch) {
+        this.player.relaunch(this.carrier.heading);
+        this.wasAfterburner = false;
+      }
+    }
+
     // Trigger sonic boom audio + pressure wave camera kick when crossing Mach 1.0 upward
     if (telemetry.justBrokeMach1) {
       this.audio.playSonicBoom();
@@ -692,7 +763,15 @@ export class Game {
         }
       }
 
-      const cmd = enemy.update(dt, this.player.position, this.player.velocity, this.player.forward, threatDist);
+      const cmd = enemy.update(
+        dt,
+        this.player.position,
+        this.player.velocity,
+        this.player.forward,
+        threatDist,
+        this.carrier.position,
+        this.player.arrested
+      );
       if (this.started && !this.gameOver && cmd) {
         if (cmd.deployFlare) {
           this.weapons.spawnFlares(enemy.position, enemy.right, enemy.forward, enemy.velocity, false);
@@ -740,6 +819,7 @@ export class Game {
       this.cameraController.update(dt, this.player, this.started);
     }
     this.environment.update(dt, this.player.position);
+    this.carrier.update(dt);
 
     // Project nose boresight & dynamic velocity vector (FPM)
     const w = window.innerWidth || 1;
@@ -822,7 +902,8 @@ export class Game {
       this.player.spec.lockRange,
       this.lockState,
       missileIncoming,
-      this.rwrThreats
+      this.rwrThreats,
+      carrierCue
     );
 
     if (this.started) {
@@ -879,6 +960,7 @@ export class Game {
     this.weapons.clear();
     this.particles.clear();
     this.postProcessor.dispose();
+    this.carrier.dispose();
     for (const e of this.enemies) e.dispose();
     this.renderer.dispose();
   }

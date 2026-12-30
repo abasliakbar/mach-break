@@ -1,4 +1,5 @@
 import type { CameraMode } from '../engine/CameraController';
+import type { CarrierApproachCue } from '../engine/Carrier';
 import { JET_ORDER, JET_SPECS, type JetId } from '../entities/JetSpecs';
 import type { PlayerTelemetry } from '../entities/PlayerJet';
 
@@ -69,6 +70,11 @@ export class HUD {
   private readonly gValue: HTMLElement;
   private readonly warningEl: HTMLElement;
   private readonly lockBannerEl: HTMLElement;
+  private readonly gearIndicatorEl: HTMLElement;
+  private readonly carrierBeaconEl: HTMLElement;
+  private readonly trapBannerEl: HTMLElement;
+  private readonly trapBannerTitleEl: HTMLElement;
+  private readonly trapBannerSubEl: HTMLElement;
   private readonly camModeEl: HTMLElement;
   private readonly audioStateEl: HTMLElement;
   private readonly muteBtnEl: HTMLButtonElement;
@@ -103,8 +109,14 @@ export class HUD {
   private readonly targetPool = new Map<number, HTMLElement>();
   private readonly edgePool = new Map<number, HTMLElement>();
   private hitTimer = 0;
+  private trapBannerTimer = 0;
+  private gearDown = false;
   private telemetryTimer = 0;
   private readonly telemetryInterval = 0.055; // ~18 Hz DOM text/bar & radar updates
+
+  // Aviation unit conversions (display layer only; flight sim stays internal km/h / m)
+  private readonly KMH_TO_KT = 0.539957;
+  private readonly M_TO_FT = 3.28084;
 
   private readonly headingPxPerDeg = 3.2;
   private readonly pitchPxPerDeg = 5.2;
@@ -218,6 +230,13 @@ export class HUD {
           <span id="heading-value">000</span>
         </div>
 
+        <!-- Carrier beacon / glideslope cue (shown on final approach) -->
+        <div class="carrier-beacon" id="carrier-beacon">
+          <span id="carrier-beacon-dist">--.-- NM</span>
+          <span id="carrier-beacon-heading">HDG --°</span>
+          <span id="carrier-beacon-cue" class="cue-off">--</span>
+        </div>
+
         <!-- Left Vertical Airspeed Tape -->
         <div class="tape-widget left">
           <div class="tape-track">
@@ -252,11 +271,14 @@ export class HUD {
           <div class="hud-tape-box altitude">
             <div class="hud-tape-label">ALTITUDE</div>
             <div class="hud-tape-value" id="alt-value">620</div>
-            <div class="hud-tape-sub">METERS MSL</div>
+            <div class="hud-tape-sub">FT MSL</div>
           </div>
         </div>
 
         <div class="gforce-panel" id="g-value">G +1.0</div>
+
+        <!-- Landing gear / hook indicator -->
+        <div class="gear-indicator" id="gear-indicator">GEAR UP</div>
 
         <!-- Top-left status -->
         <div class="hud-status-tl">
@@ -280,6 +302,12 @@ export class HUD {
         <div class="wave-banner" id="wave-banner">
           <div class="wave-banner-title" id="wave-banner-title">WAVE CLEARED</div>
           <div class="wave-banner-sub" id="wave-banner-sub">+HP · +MISSILES · +FLARES</div>
+        </div>
+
+        <!-- Carrier trap banner (brief ~2.5s) -->
+        <div class="trap-banner" id="trap-banner">
+          <div class="trap-banner-title" id="trap-banner-title">TRAP!</div>
+          <div class="trap-banner-sub" id="trap-banner-sub">LANDED — REARMED & REPAIRED</div>
         </div>
 
         <!-- Warnings & Supersonic Badge -->
@@ -441,6 +469,11 @@ export class HUD {
     this.gValue = this.root.querySelector('#g-value')!;
     this.warningEl = this.root.querySelector('#hud-warning')!;
     this.lockBannerEl = this.root.querySelector('#lock-banner')!;
+    this.gearIndicatorEl = this.root.querySelector('#gear-indicator')!;
+    this.carrierBeaconEl = this.root.querySelector('#carrier-beacon')!;
+    this.trapBannerEl = this.root.querySelector('#trap-banner')!;
+    this.trapBannerTitleEl = this.root.querySelector('#trap-banner-title')!;
+    this.trapBannerSubEl = this.root.querySelector('#trap-banner-sub')!;
     this.camModeEl = this.root.querySelector('#cam-mode')!;
     this.audioStateEl = this.root.querySelector('#audio-state')!;
     this.muteBtnEl = this.root.querySelector('#btn-mute') as HTMLButtonElement;
@@ -549,7 +582,7 @@ export class HUD {
 
   private buildVerticalTapes(): void {
     const sFrag = document.createDocumentFragment();
-    for (let spd = 0; spd <= 2800; spd += 100) {
+    for (let spd = 0; spd <= 1600; spd += 50) {
       const el = document.createElement('div');
       el.className = 'tape-tick';
       el.style.top = `${-spd * this.speedPxPerUnit}px`;
@@ -559,7 +592,7 @@ export class HUD {
     this.speedScale.appendChild(sFrag);
 
     const aFrag = document.createDocumentFragment();
-    for (let alt = 0; alt <= 4400; alt += 100) {
+    for (let alt = 0; alt <= 15000; alt += 200) {
       const el = document.createElement('div');
       el.className = 'tape-tick';
       el.style.top = `${-alt * this.altPxPerUnit}px`;
@@ -583,6 +616,29 @@ export class HUD {
   public setMuted(muted: boolean): void {
     this.audioStateEl.textContent = muted ? 'MUTED' : 'ON';
     this.muteBtnEl.classList.toggle('muted', muted);
+  }
+
+  public setLandingGear(gearDown: boolean): void {
+    this.gearDown = gearDown;
+    this.gearIndicatorEl.textContent = gearDown ? 'GEAR DOWN · HOOK ARMED' : 'GEAR UP';
+    this.gearIndicatorEl.classList.toggle('gear-down', gearDown);
+    this.gearIndicatorEl.classList.toggle('gear-up', !gearDown);
+  }
+
+  public showTrapBanner(): void {
+    this.trapBannerTitleEl.textContent = 'TRAP!';
+    this.trapBannerSubEl.textContent = 'LANDED — REARMED & REPAIRED';
+    this.trapBannerEl.classList.add('active');
+    this.trapBannerTimer = 2.5;
+  }
+
+  private updateTrapBanner(dt: number): void {
+    if (this.trapBannerTimer > 0) {
+      this.trapBannerTimer = Math.max(0, this.trapBannerTimer - dt);
+      if (this.trapBannerTimer <= 0) {
+        this.trapBannerEl.classList.remove('active');
+      }
+    }
   }
 
   public showWaveBanner(title: string, subtitle: string): void {
@@ -719,7 +775,8 @@ export class HUD {
     lockRange: number,
     overallLockState: 'none' | 'searching' | 'locking' | 'locked',
     missileIncoming: boolean,
-    rwrThreats: RwrThreat[] = []
+    rwrThreats: RwrThreat[] = [],
+    carrierCue: CarrierApproachCue | null = null
   ): void {
     // Hit marker fade
     if (this.hitTimer > 0) {
@@ -851,18 +908,42 @@ export class HUD {
     if (this.telemetryTimer < this.telemetryInterval) return;
     this.telemetryTimer = 0;
 
+    // Landing gear indicator
+    this.gearIndicatorEl.style.display = this.gearDown ? 'block' : 'none';
+
+    // Carrier beacon / glideslope cue (final approach)
+    if (carrierCue) {
+      const { distanceNm, headingDiffDeg, cue } = carrierCue;
+      this.carrierBeaconEl.style.display = 'block';
+      this.carrierBeaconEl.querySelector('#carrier-beacon-dist')!.textContent =
+        distanceNm.toFixed(2) + ' NM';
+      const cueEl = this.carrierBeaconEl.querySelector('#carrier-beacon-cue')!;
+      cueEl.textContent = cue ?? '--';
+      cueEl.className = `cue-${cue ?? 'off'}`;
+      const headingEl = this.carrierBeaconEl.querySelector('#carrier-beacon-heading');
+      if (headingEl) {
+        headingEl.textContent = `HDG ${Math.round(headingDiffDeg)}°`;
+      }
+    } else {
+      this.carrierBeaconEl.style.display = 'none';
+    }
+
+    this.updateTrapBanner(dt);
+
     // Heading compass, pitch ladder & vertical tapes
     const hdg = Math.round(t.headingDeg) % 360;
     this.headingValue.textContent = hdg.toString().padStart(3, '0');
     this.headingStrip.style.transform = `translateX(${-t.headingDeg * this.headingPxPerDeg}px)`;
     this.pitchInner.style.transform = `rotate(${-t.rollDeg}deg) translateY(${t.pitchDeg * this.pitchPxPerDeg}px)`;
 
-    this.speedValue.textContent = Math.round(t.speedKmh).toString();
-    this.machValue.textContent = `KMH · M ${t.mach.toFixed(2)}`;
-    this.speedScale.style.transform = `translateY(${t.speedKmh * this.speedPxPerUnit}px)`;
+    const speedKt = t.speedKmh * this.KMH_TO_KT;
+    this.speedValue.textContent = Math.round(speedKt).toString() + ' KT';
+    this.machValue.textContent = `M ${t.mach.toFixed(2)}`;
+    this.speedScale.style.transform = `translateY(${speedKt * this.speedPxPerUnit}px)`;
 
-    this.altValue.textContent = Math.round(t.altitudeM).toString();
-    this.altScale.style.transform = `translateY(${t.altitudeM * this.altPxPerUnit}px)`;
+    const altFt = t.altitudeM * this.M_TO_FT;
+    this.altValue.textContent = Math.round(altFt).toString() + ' FT';
+    this.altScale.style.transform = `translateY(${altFt * this.altPxPerUnit}px)`;
 
     const pct = Math.round(t.throttle * 100);
     this.throttleFill.style.width = `${t.afterburner ? 100 : pct}%`;

@@ -61,6 +61,10 @@ export class PlayerJet {
   public afterburner = false;
   public airbrake = false;
   public gForce = 1.0;
+
+  // Carrier landing state
+  public gearDown = false;
+  public arrested = false;
   public mach = 0.75;
   public cobraActive = false;
   private cobraTimer = 0;
@@ -207,7 +211,42 @@ export class PlayerJet {
     return true;
   }
 
-  private syncBasis(): void {
+  public toggleLandingGear(): boolean {
+    this.gearDown = !this.gearDown;
+    return this.gearDown;
+  }
+
+  /**
+   * Pin the jet to the carrier deck, aligned to the carrier heading.
+   * `deckPos` is the world position to park at (deck surface height).
+   */
+  public arrest(deckPos: THREE.Vector3, deckHeading: THREE.Vector3): void {
+    this.arrested = true;
+    this.position.copy(deckPos);
+    this.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), deckHeading);
+    this.syncBasis();
+    this.speedKmh = 0;
+    this.velocity.set(0, 0, 0);
+    this.throttle = 0;
+    this.afterburner = false;
+    this.airbrake = false;
+  }
+
+  /**
+   * Launch back into the fight from the deck.
+   */
+  public relaunch(launchDir: THREE.Vector3): void {
+    this.arrested = false;
+    this.throttle = 0.7;
+    this.afterburner = true;
+    this.speedKmh = this.spec.minSpeedKmh;
+    this.velocity.copy(launchDir).multiplyScalar(this.speedKmh * KMH_TO_WORLD_MPS);
+    this.position.addScaledVector(new THREE.Vector3(0, 1, 0), 20);
+    this.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), launchDir);
+    this.syncBasis();
+  }
+
+  public syncBasis(): void {
     this.forward.set(0, 0, -1).applyQuaternion(this.quaternion).normalize();
     this.up.set(0, 1, 0).applyQuaternion(this.quaternion).normalize();
     this.right.set(1, 0, 0).applyQuaternion(this.quaternion).normalize();
@@ -239,8 +278,14 @@ export class PlayerJet {
       this.missileRegenTimer = 0;
     }
 
-    // 1. Throttle, afterburner & airbrake
-    if (input.active) {
+    let speedNorm = 0;
+    let exactGround = Math.max(WATER_LEVEL, getTerrainHeight(this.position.x, this.position.z));
+    let supersonic = false;
+    let justBrokeMach1 = false;
+
+    // 1. Throttle, afterburner & airbrake (skipped while arrested on the carrier deck)
+    if (!this.arrested) {
+      if (input.active) {
       if (input.throttleUp) {
         this.throttle = Math.min(1, this.throttle + dt * 0.68);
       }
@@ -328,7 +373,7 @@ export class PlayerJet {
     const manualRoll = (input.rollLeft ? 1 : 0) - (input.rollRight ? 1 : 0);
     const manualYaw = (input.yawLeft ? 1 : 0) - (input.yawRight ? 1 : 0);
 
-    const speedNorm = (this.speedKmh - minSpeedKmh) / (maxAbSpeedKmh - minSpeedKmh);
+    speedNorm = (this.speedKmh - minSpeedKmh) / (maxAbSpeedKmh - minSpeedKmh);
     const agility = 0.92 + Math.sin(Math.min(1, speedNorm * 1.3) * Math.PI * 0.5) * 0.32;
 
     const maxRoll = this.spec.rollRate;
@@ -415,7 +460,7 @@ export class PlayerJet {
     this.position.addScaledVector(this.velocity, dt);
 
     // Exact terrain & lake surface floor safety (never clip through mountain ridges)
-    const exactGround = Math.max(WATER_LEVEL, getTerrainHeight(this.position.x, this.position.z));
+    exactGround = Math.max(WATER_LEVEL, getTerrainHeight(this.position.x, this.position.z));
     const minAltitude = exactGround + minClearance;
     if (this.position.y < minAltitude) {
       this.position.y = minAltitude;
@@ -432,8 +477,8 @@ export class PlayerJet {
     // 5. Altitude-based speed of sound & true Mach number + sonic boom detection
     const speedOfSoundKmh = 1225 - Math.min(this.position.y, 11000) * 0.014;
     this.mach = this.speedKmh / speedOfSoundKmh;
-    const supersonic = this.mach >= 1.0;
-    const justBrokeMach1 = supersonic && !this.wasSupersonic && input.active;
+    supersonic = this.mach >= 1.0;
+    justBrokeMach1 = supersonic && !this.wasSupersonic && input.active;
     this.wasSupersonic = supersonic;
 
     // 6. G-force calculation (negative G spike during sudden nose-down push / Cobra recovery)
@@ -445,6 +490,14 @@ export class PlayerJet {
     this.smoothedG += (instantG - this.smoothedG) * Math.min(1, dt * 6);
     this.gForce = this.smoothedG;
     this.prevForward.copy(this.forward);
+    } // end if (!this.arrested)
+
+    if (this.arrested) {
+      this.speedKmh = 0;
+      this.mach = 0;
+      this.gForce = 1.0;
+      this.smoothedG = 1.0;
+    }
 
     // 7. Update visuals, Mach cone, over-wing vapor & contrails
     const aoaVapor = Math.min(

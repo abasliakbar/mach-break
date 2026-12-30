@@ -679,6 +679,94 @@ body,
   text-shadow: 0 0 8px rgba(0, 0, 0, 0.85);
   opacity: 0;
 }
+
+/* Landing gear / hook indicator */
+.gear-indicator {
+  position: fixed;
+  left: 50%;
+  top: calc(50% + 110px);
+  transform: translateX(-50%);
+  display: none;
+  padding: 4px 10px;
+  border: 1px solid var(--hud-green-dim);
+  background: rgba(5, 16, 26, 0.55);
+  color: var(--hud-green);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-shadow: var(--hud-shadow);
+  border-radius: 2px;
+}
+.gear-indicator.gear-down {
+  border-color: var(--hud-amber);
+  color: var(--hud-amber);
+  text-shadow: 0 0 8px rgba(255, 204, 72, 0.6);
+}
+
+/* Carrier beacon / glideslope cue (final approach) */
+.carrier-beacon {
+  position: fixed;
+  top: 130px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 10px;
+  border: 1px solid var(--hud-green-dim);
+  background: rgba(5, 16, 26, 0.55);
+  color: var(--hud-green);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-shadow: var(--hud-shadow);
+  border-radius: 2px;
+}
+.carrier-beacon .cue-on_glideslope { color: var(--hud-green); }
+.carrier-beacon .cue-too_low,
+.carrier-beacon .cue-too_high { color: var(--hud-amber); }
+.carrier-beacon .cue-off_axis { color: var(--hud-red); }
+.carrier-beacon .cue-off { color: rgba(120, 160, 170, 0.6); }
+
+/* Carrier trap banner (~2.5s) */
+.trap-banner {
+  position: fixed;
+  top: 42%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 16px 40px;
+  border: 2px solid var(--hud-amber);
+  background: rgba(20, 10, 6, 0.85);
+  backdrop-filter: blur(4px);
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  z-index: 28;
+  display: none;
+}
+.trap-banner.active {
+  display: block;
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+.trap-banner-title {
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 900;
+  letter-spacing: 0.28em;
+  color: var(--hud-amber);
+  text-shadow: 0 0 20px rgba(255, 204, 72, 0.7);
+  margin: 0;
+}
+.trap-banner-sub {
+  font-size: 12px;
+  letter-spacing: 0.2em;
+  color: var(--hud-white);
+  margin-top: 4px;
+  text-shadow: var(--hud-shadow);
+}
 .lock-status-banner.locking { opacity: 1; color: var(--hud-amber); }
 .lock-status-banner.locked { opacity: 1; color: var(--hud-red); }
 

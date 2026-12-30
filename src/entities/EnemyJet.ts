@@ -12,8 +12,9 @@ import type { JetId } from './JetSpecs';
  */
 export class EnemyJet {
   public readonly id: number;
+  public readonly jetType: JetId;
   public readonly callsign: string;
-  public readonly rig: JetVisualRig;
+  public rig: JetVisualRig;
   public readonly position = new THREE.Vector3();
   public readonly quaternion = new THREE.Quaternion();
   public readonly forward = new THREE.Vector3(0, 0, -1);
@@ -54,6 +55,7 @@ export class EnemyJet {
   ) {
     this.scene = scene;
     this.id = id;
+    this.jetType = jetType;
     this.callsign = callsign;
     this.scaling = scaling;
     this.ai = new DogfightAI(scaling);
@@ -107,7 +109,9 @@ export class EnemyJet {
     playerPos: THREE.Vector3,
     playerVel: THREE.Vector3,
     playerFwd: THREE.Vector3,
-    threatDistance: number | null
+    threatDistance: number | null,
+    carrierPos: THREE.Vector3 | null = null,
+    playerArrested = false
   ): AIControlOutput | null {
     if (!this.alive) return null;
     this.time += dt;
@@ -119,12 +123,47 @@ export class EnemyJet {
       threatDistance
     );
 
+    // When the player is parked on the carrier deck, ignore them entirely:
+    // wander away from the carrier and hold fire.
+    let aimX = cmd.aimDirection.x;
+    let aimY = cmd.aimDirection.y;
+    let aimZ = cmd.aimDirection.z;
+    if (playerArrested) {
+      aimX = Math.cos(this.time * 0.2);
+      aimY = 0;
+      aimZ = Math.sin(this.time * 0.2);
+      cmd.firePrimary = false;
+      cmd.fireMissile = false;
+    }
+
+    // Carrier repulsion: steer clear of the flight deck so aggressors
+    // never fly into the carrier or camp the landing zone.
+    if (carrierPos) {
+      this.tmpVec1.copy(this.position).sub(carrierPos);
+      const distToCarrier = this.tmpVec1.length();
+      const repelRange = 1100;
+      if (distToCarrier > 0 && distToCarrier < repelRange) {
+        this.tmpVec1.normalize();
+        const strength = (1 - distToCarrier / repelRange) * 1.5;
+        aimX += this.tmpVec1.x * strength;
+        aimY += this.tmpVec1.y * strength;
+        aimZ += this.tmpVec1.z * strength;
+        const len = Math.sqrt(aimX * aimX + aimY * aimY + aimZ * aimZ);
+        if (len > 0) {
+          aimX /= len;
+          aimY /= len;
+          aimZ /= len;
+        }
+      }
+    }
+
+    this.tmpInvQuat.copy(this.quaternion).invert();
+    this.tmpVec1.set(aimX, aimY, aimZ);
+    const localTarget = this.tmpVec1.applyQuaternion(this.tmpInvQuat);
+
     const speedBonus = Math.min(260, (this.scaling.wave - 1) * 35);
     const targetSpeed = (cmd.afterburner ? 1360 : 660 + cmd.throttle * 520) + speedBonus;
     this.speedKmh += (targetSpeed - this.speedKmh) * Math.min(1, dt * 0.85);
-
-    this.tmpInvQuat.copy(this.quaternion).invert();
-    const localTarget = this.tmpVec1.copy(cmd.aimDirection).applyQuaternion(this.tmpInvQuat);
 
     const yawErr = Math.atan2(-localTarget.x, -localTarget.z);
     const horiz = Math.hypot(localTarget.x, localTarget.z);
@@ -196,4 +235,5 @@ export class EnemyJet {
     this.scene.remove(this.leftContrail.mesh);
     this.scene.remove(this.rightContrail.mesh);
   }
+
 }

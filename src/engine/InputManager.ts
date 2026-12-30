@@ -34,6 +34,7 @@ export class InputManager {
   private readonly onPauseToggle: () => void;
   private readonly onHelpToggle: () => void;
   private readonly onCobra: () => void;
+  private readonly onToggleLandingGear: () => void;
 
   private readonly handleMouseMove = (e: MouseEvent) => {
     const w = window.innerWidth || 1;
@@ -100,6 +101,7 @@ export class InputManager {
       if (code === 'KeyR' && this.state.active) this.onFireMissile();
       if (code === 'KeyF' && this.state.active) this.onDeployFlare();
       if (code === 'KeyX' && this.state.active) this.onCobra();
+      if (code === 'KeyG' && this.state.active) this.onToggleLandingGear();
       if (code === 'Backspace' && this.state.active) this.onReset();
     }
 
@@ -134,6 +136,7 @@ export class InputManager {
     onPauseToggle: () => void;
     onHelpToggle: () => void;
     onCobra: () => void;
+    onToggleLandingGear: () => void;
   }) {
     this.onCameraToggle = callbacks.onCameraToggle;
     this.onMuteToggle = callbacks.onMuteToggle;
@@ -143,6 +146,7 @@ export class InputManager {
     this.onPauseToggle = callbacks.onPauseToggle;
     this.onHelpToggle = callbacks.onHelpToggle;
     this.onCobra = callbacks.onCobra;
+    this.onToggleLandingGear = callbacks.onToggleLandingGear;
 
     const w = window.innerWidth || 1280;
     const h = window.innerHeight || 720;
